@@ -1,0 +1,8 @@
+{
+  "name": "kezako-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Tests automatiques gratuits pour Kézako",
+  "scripts": { "test": "playwright test" },
+  "devDependencies": { "@playwright/test": "^1.49.0" }
+}
