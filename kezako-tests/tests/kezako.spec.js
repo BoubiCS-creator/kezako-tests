@@ -78,51 +78,82 @@ test('mobile sans scroll pour répondre', async ({ browser }) => {
   await contexte.close();
 });
 
-test('multijoueur 3 joueurs, réponses masquées', async ({ browser }) => {
-  test.setTimeout(240000);
+async function jouerMultijoueur(browser, nombreJoueurs, verifierCinquiemeRefuse = false) {
   const contextes = [];
   const pages = [];
-  for (let i = 0; i < 3; i++) {
+  const nombreContextes = nombreJoueurs + (verifierCinquiemeRefuse ? 1 : 0);
+  for (let i = 0; i < nombreContextes; i++) {
     const contexte = await browser.newContext({ locale: 'fr-FR' });
     contextes.push(contexte);
     pages.push(await contexte.newPage());
   }
-  const [hote, invite1, invite2] = pages;
-  await hote.goto('/');
-  await hote.locator('#name-create').fill('Joueur1');
-  await hote.locator('#btn-create').click();
-  await expect(hote.locator('#screen-lobby')).toBeVisible();
-  const code = (await hote.locator('#lobby-code').innerText()).trim();
-  expect(code).toMatch(/^[A-Z0-9]{4,8}$/);
-  for (const [page, pseudo] of [[invite1, 'Joueur2'], [invite2, 'Joueur3']]) {
-    await page.goto('/');
-    await page.locator('#name-join').fill(pseudo);
-    await page.locator('#code-join').fill(code);
-    await page.locator('#btn-join').click();
-    await expect(page.locator('#screen-lobby')).toBeVisible({ timeout: 30000 });
-  }
-  await expect(hote.locator('#lobby-count')).toHaveText('3', { timeout: 30000 });
-  await choisirChip(hote, '#set-rounds', '3 manches');
-  await choisirChip(hote, '#set-duration', '8 s').catch(() => choisirChip(hote, '#set-duration', '8'));
-  await hote.locator('#btn-start').click();
-  for (const page of pages) {
-    await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
-    await expect(page.locator('#answer-input')).toBeVisible();
-  }
-  await invite2.locator('#answer-input').fill('tentative-secrete-xyz');
-  await invite2.locator('#btn-answer').click();
-  await hote.waitForTimeout(1500);
-  await expect(hote.locator('body')).not.toContainText('tentative-secrete-xyz');
-  await expect(invite1.locator('body')).not.toContainText('tentative-secrete-xyz');
-  for (let manche = 0; manche < 3; manche++) {
-    await hote.waitForTimeout(11000);
-    for (const page of pages) {
-      const deconnecte = await page.getByText(/déconnecté|connexion perdue/i).count();
-      expect(deconnecte, 'aucun joueur déconnecté').toBe(0);
+  const joueurs = pages.slice(0, nombreJoueurs);
+  const hote = joueurs[0];
+  try {
+    await hote.goto('/');
+    await hote.locator('#name-create').fill('Joueur1');
+    await hote.locator('#btn-create').click();
+    await expect(hote.locator('#screen-lobby')).toBeVisible();
+    const code = (await hote.locator('#lobby-code').innerText()).trim();
+    expect(code).toMatch(/^[A-Z0-9]{4,8}$/);
+
+    for (let i = 1; i < nombreJoueurs; i++) {
+      const page = joueurs[i];
+      await page.goto('/');
+      await page.locator('#name-join').fill(`Joueur${i + 1}`);
+      await page.locator('#code-join').fill(code);
+      await page.locator('#btn-join').click();
+      await expect(page.locator('#screen-lobby')).toBeVisible({ timeout: 30000 });
     }
+    await expect(hote.locator('#lobby-count')).toHaveText(String(nombreJoueurs), { timeout: 30000 });
+
+    if (verifierCinquiemeRefuse) {
+      const cinquieme = pages[nombreJoueurs];
+      await cinquieme.goto('/');
+      await cinquieme.locator('#name-join').fill('Joueur5');
+      await cinquieme.locator('#code-join').fill(code);
+      await cinquieme.locator('#btn-join').click();
+      await expect(cinquieme.locator('body')).toContainText('Ce salon est plein (4 joueurs max).', { timeout: 30000 });
+      await expect(hote.locator('#lobby-count')).toHaveText('4');
+    }
+
+    await choisirChip(hote, '#set-rounds', '3 manches');
+    await choisirChip(hote, '#set-duration', '8 s').catch(() => choisirChip(hote, '#set-duration', '8'));
+    await hote.locator('#btn-start').click();
+    for (const page of joueurs) {
+      await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
+      await expect(page.locator('#answer-input')).toBeVisible();
+    }
+
+    const dernierInvite = joueurs[joueurs.length - 1];
+    await dernierInvite.locator('#answer-input').fill('tentative-secrete-xyz');
+    await dernierInvite.locator('#btn-answer').click();
+    await hote.waitForTimeout(1500);
+    for (const page of joueurs.slice(0, -1)) {
+      await expect(page.locator('body')).not.toContainText('tentative-secrete-xyz');
+    }
+
+    for (let manche = 0; manche < 3; manche++) {
+      await hote.waitForTimeout(11000);
+      for (const page of joueurs) {
+        const deconnecte = await page.getByText(/déconnecté|connexion perdue/i).count();
+        expect(deconnecte, 'aucun joueur déconnecté').toBe(0);
+      }
+    }
+    for (const page of joueurs) {
+      await expect(page.locator('#screen-podium')).toBeVisible({ timeout: 40000 });
+    }
+  } finally {
+    for (const contexte of contextes) await contexte.close();
   }
-  for (const page of pages) {
-    await expect(page.locator('#screen-podium')).toBeVisible({ timeout: 40000 });
-  }
-  for (const contexte of contextes) await contexte.close();
+}
+
+test('multijoueur 3 joueurs, réponses masquées', async ({ browser }) => {
+  test.setTimeout(240000);
+  await jouerMultijoueur(browser, 3);
+});
+
+test('multijoueur 4 joueurs, 5e refusé, réponses masquées', async ({ browser }) => {
+  test.setTimeout(300000);
+  await jouerMultijoueur(browser, 4, true);
 });
