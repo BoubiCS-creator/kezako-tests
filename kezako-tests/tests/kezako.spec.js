@@ -103,7 +103,7 @@ async function etatVisible(page) {
       overlayTitre: txt('overlay-title'),
       overlayTexte: txt('overlay-text'),
       overlayBoutons: boutons,
-      homeError: vis('home-error') ? txt('home-error') : '',
+      homeError: vis('home-error') ? txt('home-error') : (document.body.innerText.match(/Ce salon est plein[^\n]*/)?.[0] || ''),
       lobbyCount: txt('lobby-count'),
       lobbyPlayers: txt('lobby-players'),
     };
