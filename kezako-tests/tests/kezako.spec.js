@@ -210,7 +210,7 @@ async function arriverInvite(browser, contextes, hote, code, pseudo, compteurAtt
   return page;
 }
 
-async function jouerMultijoueur(browser, nombreJoueurs, verifierCinquiemeRefuse = false) {
+async function jouerMultijoueur(browser, nombreJoueurs, verifierRefusAuDela = false) {
   const contextes = [];
   const erreurs = [];
   const joueurs = [];
@@ -234,19 +234,20 @@ async function jouerMultijoueur(browser, nombreJoueurs, verifierCinquiemeRefuse 
         browser, contextes, hote, code, `Joueur${i + 1}`, i + 1, erreurs));
     }
 
-    if (verifierCinquiemeRefuse) {
-      const cinquieme = await nouveauJoueur(browser, contextes, 'Joueur5', erreurs);
-      await cinquieme.goto('/');
-      await cinquieme.locator('#name-join').fill('Joueur5');
-      await cinquieme.locator('#code-join').fill(code);
-      await cinquieme.locator('#btn-join').click();
-      const issue5 = await attendreArrivee(cinquieme);
-      if (issue5.ok) {
-        throw new Error('le 5e joueur est entre dans un salon de 4');
+    if (verifierRefusAuDela) {
+      const pseudoRefuse = `Joueur${nombreJoueurs + 1}`;
+      const refuse = await nouveauJoueur(browser, contextes, pseudoRefuse, erreurs);
+      await refuse.goto('/');
+      await refuse.locator('#name-join').fill(pseudoRefuse);
+      await refuse.locator('#code-join').fill(code);
+      await refuse.locator('#btn-join').click();
+      const issueRefus = await attendreArrivee(refuse);
+      if (issueRefus.ok) {
+        throw new Error(`le joueur ${nombreJoueurs + 1} est entre dans un salon de ${nombreJoueurs}`);
       }
-      expect(issue5.message, 'message salon plein visible pour le 5e joueur')
-        .toContain('Ce salon est plein (4 joueurs max).');
-      await attendreCompteurHote(hote, 4, 'Joueur5 refuse');
+      expect(issueRefus.message, 'message salon plein visible pour le joueur refuse')
+        .toContain(`Ce salon est plein (${nombreJoueurs} joueurs max).`);
+      await attendreCompteurHote(hote, nombreJoueurs, `${pseudoRefuse} refuse`);
     }
 
     await choisirChip(hote, '#set-rounds', '3 manches');
@@ -298,7 +299,7 @@ test('multijoueur 3 joueurs, réponses masquées', async ({ browser }) => {
   await jouerMultijoueur(browser, 3);
 });
 
-test('multijoueur 4 joueurs, 5e refusé, réponses masquées', async ({ browser }) => {
-  test.setTimeout(300000);
-  await jouerMultijoueur(browser, 4, true);
+test('multijoueur 6 joueurs, 7e refusé, réponses masquées', async ({ browser }) => {
+  test.setTimeout(420000);
+  await jouerMultijoueur(browser, 6, true);
 });
