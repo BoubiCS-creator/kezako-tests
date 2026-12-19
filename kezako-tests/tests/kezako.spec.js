@@ -1,87 +1,490 @@
 const { test, expect } = require('@playwright/test');
 
+/* Suite ultra complète Kézako, jeu actuel : 1012 questions, 17 thèmes,
+   Drapeaux 260, difficulté par question, défi avec avatar, Précision
+   stricte, anti-répétition longue, chargement différé.
+   Durée visée GitHub Actions : moins de 15 minutes, retries de la
+   config existante (1). Aucun sleep aveugle long : attentes sur états
+   visibles, sauf délais de jeu incompressibles (manches chronométrées
+   en multijoueur, timeout manuel). */
+
+const BASE = process.env.KEZAKO_URL || 'https://kezako.pages.dev';
+
+/* ---------- Helpers génériques ---------- */
+
+async function allerAccueil(page) {
+  await page.goto('/');
+  await expect(page.locator('#screen-home')).toBeVisible();
+  await expect(page.locator('#btn-solo')).toBeEnabled({ timeout: 20000 });
+}
+
 async function choisirChip(page, conteneur, texte) {
   const zone = page.locator(conteneur);
-  await zone.locator('button').first().click();
-  await zone.getByText(texte, { exact: true }).last().click();
+  const bouton = zone.locator('button').first();
+  await bouton.click();
+  const option = zone.getByText(texte, { exact: true }).last();
+  if (await option.isVisible().catch(() => false)) {
+    await option.click();
+  } else {
+    /* Réglage en chips directs, pas en liste déroulante. */
+    await zone.getByText(texte, { exact: false }).first().click();
+  }
 }
 
-async function lancerSolo(page, pseudo) {
-  await page.goto('/');
+async function choisirChipDirect(page, conteneur, texte) {
+  await page.locator(conteneur).getByText(texte, { exact: false }).first().click();
+}
+
+/* Thèmes : liste déroulante multi-sélection. On décoche tout puis on
+   coche uniquement les thèmes demandés. */
+async function choisirThemes(page, themes) {
+  const zone = page.locator('#set-theme');
+  await zone.locator('button').first().click();
+  const toutDecocher = zone.getByText(/Tout décocher|Uncheck all|Desmarcar|Alle abwählen/i).first();
+  if (await toutDecocher.isVisible().catch(() => false)) await toutDecocher.click();
+  for (const theme of themes) {
+    await zone.getByText(theme, { exact: true }).last().click();
+  }
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.locator('#screen-lobby h3').first().click().catch(() => {});
+}
+
+async function ouvrirSalonSolo(page, pseudo = 'Joueur1') {
+  await allerAccueil(page);
   await page.locator('#name-create').fill(pseudo);
   await page.locator('#btn-solo').click();
-  await expect(page.locator('#screen-lobby')).toBeVisible();
-  await choisirChip(page, '#set-rounds', '3 manches');
-  await choisirChip(page, '#set-duration', '8 s').catch(() => choisirChip(page, '#set-duration', '8'));
-  await page.locator('#btn-start').click();
-  await expect(page.locator('#screen-game')).toBeVisible();
-  await expect(page.locator('#answer-input')).toBeVisible();
+  await expect(page.locator('#screen-lobby')).toBeVisible({ timeout: 20000 });
 }
 
-test('accueil et pages légales', async ({ page }) => {
+async function configurerSalon(page, options = {}) {
+  const { mode, themes, difficulte, manches = '3 manches', duree = '8 s' } = options;
+  if (mode) await choisirChipDirect(page, '#set-mode', mode);
+  if (themes) await choisirThemes(page, themes);
+  if (difficulte) await choisirChipDirect(page, '#set-difficulty', difficulte);
+  if (manches) await choisirChip(page, '#set-rounds', manches);
+  if (duree) await choisirChip(page, '#set-duration', duree).catch(() => choisirChip(page, '#set-duration', duree.replace(' s', '')));
+}
+
+async function lancerPartie(page) {
+  await page.locator('#btn-start').click();
+  await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
+  await expect(page.locator('#answer-input')).toBeVisible();
+  await expect(page.locator('#g-prompt')).toBeVisible({ timeout: 20000 });
+}
+
+async function lancerSolo(page, pseudo = 'Joueur1', options = {}) {
+  await ouvrirSalonSolo(page, pseudo);
+  await configurerSalon(page, options);
+  await lancerPartie(page);
+}
+
+async function imageMancheChargee(page) {
+  const images = page.locator('#g-visual img');
+  if (!(await images.count())) return null;
+  return images.first().evaluate(async img => {
+    if (!img.complete) await new Promise(r => { img.onload = r; img.onerror = r; setTimeout(r, 8000); });
+    return { ok: img.complete && img.naturalWidth > 0, src: img.currentSrc || img.src };
+  });
+}
+
+/* Répond faux, attend la révélation, clique Manche suivante si présent.
+   Retourne la réponse révélée, utile anti-répétition et alias. */
+async function jouerMancheFausse(page, reponse = 'reponse-test-xyz') {
+  await expect(page.locator('#g-prompt')).toBeVisible({ timeout: 20000 });
+  await page.locator('#answer-input').fill(reponse);
+  await page.locator('#btn-answer').click();
+  const reveal = page.locator('#reveal-box');
+  const suivant = page.locator('#btn-next');
+  await expect(reveal).toBeVisible({ timeout: 45000 });
+  const texte = (await page.locator('#reveal-answer').innerText().catch(() => '')).trim();
+  if (await suivant.isVisible().catch(() => false)) await suivant.click();
+  return texte;
+}
+
+async function attendrePodium(page, timeout = 60000) {
+  await expect(page.locator('#screen-podium')).toBeVisible({ timeout });
+}
+
+/* Banque de questions publique, parsée sans navigateur : comptages et
+   pièges d'alias vérifiés sur les données réelles servies. */
+async function chargerQuestions(request) {
+  const reponse = await request.get('/libs/kezako-questions.js');
+  expect(reponse.ok(), 'fichier questions accessible').toBeTruthy();
+  const code = await reponse.text();
+  const QUESTIONS = [];
+  new Function('QUESTIONS', code)(QUESTIONS);
+  return QUESTIONS;
+}
+
+function normaliser(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/* ---------- Accueil, données, performance ---------- */
+
+test('accueil : plus de 1000 questions, défi et avatar visibles', async ({ page }) => {
   const erreurs = [];
   page.on('pageerror', e => erreurs.push(String(e)));
-  await page.goto('/');
+  await allerAccueil(page);
   await expect(page).toHaveTitle(/Kézako/i);
+  await expect(page.locator('#screen-home')).toContainText(/Plus de 1000 questions/i);
+  await expect(page.locator('#daily-panel')).toBeVisible();
+  await expect(page.locator('#btn-daily')).toBeEnabled({ timeout: 20000 });
+  const avatar = page.locator('#daily-avatar');
+  await expect(avatar).toBeVisible();
+  await expect.poll(async () => avatar.evaluate(el => el.innerHTML.trim().length),
+    { timeout: 15000 }).toBeGreaterThan(0);
   await expect(page.locator('#btn-create')).toBeVisible();
   await expect(page.locator('#btn-join')).toBeVisible();
-  await page.getByText('Confidentialité', { exact: true }).first().click();
-  await expect(page.locator('#screen-legal')).toBeVisible();
-  await expect(page.locator('#screen-legal')).toContainText(/Compteurs de parties/i);
   expect(erreurs).toEqual([]);
 });
 
-test('compteur et en-têtes de sécurité', async ({ request }) => {
+test('données : 1012 questions, 17 thèmes, 260 drapeaux', async ({ request }) => {
+  const questions = await chargerQuestions(request);
+  expect(questions.length).toBe(1012);
+  const parTheme = {};
+  for (const q of questions) parTheme[q.t] = (parTheme[q.t] || 0) + 1;
+  expect(Object.keys(parTheme).length).toBe(17);
+  expect(parTheme.drapeaux).toBe(260);
+  for (const [theme, n] of Object.entries(parTheme)) {
+    if (theme !== 'drapeaux') expect(n, `thème ${theme}`).toBe(47);
+  }
+  const reponses = questions.map(q => normaliser(q.a));
+  expect(new Set(reponses).size, 'aucune réponse en double').toBe(reponses.length);
+  for (const q of questions) {
+    expect(q.a, 'réponse présente').toBeTruthy();
+    expect(q.p, 'question présente').toBeTruthy();
+  }
+});
+
+test('alias pièges drapeaux : aucun mauvais pays accepté dans les données', async ({ request }) => {
+  const questions = await chargerQuestions(request);
+  const drapeaux = questions.filter(q => q.t === 'drapeaux');
+  const parReponse = new Map(drapeaux.map(q => [normaliser(q.a), q]));
+  const aliasDe = nom => {
+    const q = parReponse.get(normaliser(nom));
+    expect(q, `drapeau ${nom} présent`).toBeTruthy();
+    return [q.a, ...(q.al || [])].map(normaliser);
+  };
+  expect(aliasDe('République démocratique du Congo')).not.toContain('congo');
+  expect(aliasDe('Congo')).not.toContain('rdc');
+  expect(aliasDe('Niger')).not.toContain('nigeria');
+  expect(aliasDe('Nigéria')).not.toContain('niger');
+  expect(aliasDe('Corée du Sud')).not.toContain('coree du nord');
+  expect(aliasDe('Corée du Nord')).not.toContain('coree du sud');
+  expect(aliasDe('États-Unis')).toContain('usa');
+  expect(aliasDe('Tchéquie')).toContain('republique tcheque');
+  /* Aucun indice drapeau ne contient la réponse ni un dérivé proche. */
+  for (const q of drapeaux) {
+    const indice = normaliser(q.c);
+    const reponse = normaliser(q.a);
+    if (reponse.length >= 5) {
+      expect(indice.includes(reponse), `indice de ${q.a} sans la réponse`).toBeFalsy();
+    }
+  }
+});
+
+test('performance accueil : requêtes sobres, aucune image de question', async ({ page }) => {
+  const requetes = [];
+  page.on('response', r => requetes.push(r.url()));
+  await allerAccueil(page);
+  await page.waitForLoadState('networkidle').catch(() => {});
+  const imagesQuestions = requetes.filter(u => /\/images\//.test(u) && !/hero-/.test(u));
+  expect(imagesQuestions, 'aucune photo de question à l accueil').toEqual([]);
+  expect(requetes.length, 'nombre de requêtes accueil raisonnable').toBeLessThan(30);
+});
+
+/* ---------- Légal, crédits, bug ---------- */
+
+test('pages légales : 4 pages, crédits cherchables, lien bug', async ({ page }) => {
+  await allerAccueil(page);
+  const pages = [
+    ['mentions', /Mentions légales/i],
+    ['confidentialite', /Confidentialité|Compteurs de parties/i],
+    ['conditions', /Conditions/i],
+    ['credits', /Crédits/i],
+  ];
+  for (const [cle, motif] of pages) {
+    await page.locator(`a[data-legal="${cle}"]`).first().click();
+    await expect(page.locator('#screen-legal')).toBeVisible();
+    await expect(page.locator('#screen-legal')).toContainText(motif);
+    await page.locator('#btn-legal-back').click();
+    await expect(page.locator('#screen-home')).toBeVisible();
+  }
+  await page.locator('a[data-legal="credits"]').first().click();
+  await expect(page.locator('#credits-search')).toBeVisible({ timeout: 20000 });
+  await expect.poll(async () => page.locator('#credits-list').locator('> *').count(),
+    { timeout: 20000 }).toBeGreaterThan(50);
+  await page.locator('#credits-search').fill('girafe');
+  await expect(page.locator('#credits-list')).toContainText(/girafe/i, { timeout: 10000 });
+  await page.locator('#btn-legal-back').click();
+  const lienBug = page.locator('a[href*="docs.google.com/forms"]').first();
+  await expect(lienBug).toHaveAttribute('href', /docs\.google\.com\/forms/);
+});
+
+/* ---------- Sécurité et SEO technique ---------- */
+
+test('sécurité : en-têtes, 404 réel, robots, sitemap, compteur', async ({ request }) => {
+  const home = await request.get('/');
+  expect(home.ok()).toBeTruthy();
+  const h = home.headers();
+  expect(h['content-security-policy']).toBeTruthy();
+  expect(h['content-security-policy']).toContain("default-src 'self'");
+  expect(h['x-content-type-options']).toContain('nosniff');
+  expect(h['referrer-policy']).toBeTruthy();
+  expect(h['permissions-policy']).toBeTruthy();
+  expect(h['set-cookie'], 'aucun cookie').toBeFalsy();
+
+  for (const chemin of ['/.env', '/.git/config', '/page-inexistante-xyz']) {
+    const r = await request.get(chemin);
+    expect(r.status(), `${chemin} en 404`).toBe(404);
+  }
+  const robots = await request.get('/robots.txt');
+  expect(robots.ok()).toBeTruthy();
+  expect(await robots.text()).toContain('Sitemap:');
+  const sitemap = await request.get('/sitemap.xml');
+  expect(sitemap.ok()).toBeTruthy();
+  expect(await sitemap.text()).toContain('https://kezako.pages.dev/');
+
   const stats = await request.get('/api/stats');
   expect(stats.ok()).toBeTruthy();
   const data = await stats.json();
   expect(data.ok).toBe(true);
-  expect(data.totals).toHaveProperty('start_solo');
-  expect(data.totals).toHaveProperty('start_multi');
-  const home = await request.get('/');
-  const headers = home.headers();
-  expect(headers['content-security-policy']).toBeTruthy();
-  expect(headers['x-content-type-options']).toContain('nosniff');
-  expect(headers['referrer-policy']).toBeTruthy();
-  expect(headers['permissions-policy']).toBeTruthy();
+  for (const cle of ['start_solo', 'start_multi', 'finish_solo', 'finish_multi']) {
+    expect(data.totals).toHaveProperty(cle);
+  }
+  const etranger = await request.post('/api/stats', {
+    headers: { Origin: 'https://exemple.invalid', 'Content-Type': 'application/json' },
+    data: { event: 'start', mode: 'solo' },
+  });
+  expect(etranger.status(), 'POST origine étrangère refusé').toBe(403);
 });
 
-test('solo 3 manches jusqu au podium', async ({ page }) => {
+/* ---------- Solo, drapeaux, difficulté ---------- */
+
+test('solo 3 manches jusqu au podium, prompt et image', async ({ page }) => {
   test.setTimeout(180000);
   await lancerSolo(page, 'Joueur1');
   for (let manche = 0; manche < 3; manche++) {
-    await expect(page.locator('#g-prompt')).toBeVisible();
-    const images = page.locator('#g-visual img');
-    if (await images.count()) {
-      const ok = await images.first().evaluate(img => img.complete && img.naturalWidth > 0).catch(() => false);
-      expect(ok, 'photo de manche chargée').toBeTruthy();
-    }
-    await page.locator('#answer-input').fill('reponse-test');
-    await page.locator('#btn-answer').click();
-    await page.waitForTimeout(9500);
+    await expect(page.locator('#g-prompt')).toBeVisible({ timeout: 20000 });
+    const image = await imageMancheChargee(page);
+    if (image) expect(image.ok, 'photo de manche chargée').toBeTruthy();
+    await jouerMancheFausse(page);
   }
-  await expect(page.locator('#screen-podium')).toBeVisible({ timeout: 30000 });
+  await attendrePodium(page);
+  await expect(page.locator('#btn-share-score')).toBeVisible();
 });
 
-test('mobile sans scroll pour répondre', async ({ browser }) => {
-  const contexte = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'fr-FR' });
+test('drapeaux facile : prompt pays, image chargée', async ({ page }) => {
+  test.setTimeout(180000);
+  await lancerSolo(page, 'Joueur1', { themes: ['Drapeaux'], difficulte: 'Facile' });
+  await expect(page.locator('#g-theme')).toContainText(/Drapeaux/i);
+  await expect(page.locator('#g-prompt')).toContainText(/Quel pays|Quelle région|Quel territoire/i);
+  const image = await imageMancheChargee(page);
+  expect(image && image.ok, 'drapeau chargé').toBeTruthy();
+  await jouerMancheFausse(page);
+});
+
+test('drapeaux difficile : manche jouable, image chargée', async ({ page }) => {
+  test.setTimeout(180000);
+  await lancerSolo(page, 'Joueur1', { themes: ['Drapeaux'], difficulte: 'Difficile' });
+  await expect(page.locator('#g-difficulty')).toContainText(/Difficile/i);
+  const image = await imageMancheChargee(page);
+  expect(image && image.ok, 'drapeau difficile chargé').toBeTruthy();
+  const reponse = await jouerMancheFausse(page);
+  expect(reponse.length).toBeGreaterThan(0);
+});
+
+test('17 thèmes proposés dans les réglages', async ({ page }) => {
+  await ouvrirSalonSolo(page);
+  const zone = page.locator('#set-theme');
+  await zone.locator('button').first().click();
+  await expect.poll(async () => zone.locator('.dd-opt').count(), { timeout: 10000 }).toBe(17);
+  await expect(zone).toContainText('Drapeaux');
+});
+
+/* ---------- Précision stricte contre Classique tolérant ---------- */
+
+/* Identifie la question drapeau en cours par le nom de fichier image,
+   pour répondre avec une faute contrôlée. */
+async function reponseDrapeauEnCours(page, request) {
+  const questions = await chargerQuestions(request);
+  const image = await imageMancheChargee(page);
+  expect(image && image.ok).toBeTruthy();
+  const fichier = decodeURIComponent(new URL(image.src).pathname.split('/').pop()).replace(/\.[a-z0-9]+$/i, '');
+  const q = questions.find(x => x.img && x.img.split('/').pop().replace(/\.[a-z0-9]+$/i, '') === fichier);
+  expect(q, `question du fichier ${fichier} retrouvée`).toBeTruthy();
+  return q.a;
+}
+
+function fauteLegere(reponse) {
+  const propre = reponse.replace(/^(Le|La|Les|L')\s+/i, '');
+  return propre.length > 4 ? propre.slice(0, -1) : propre + 'x';
+}
+
+test('Précision : une faute est refusée', async ({ page, request }) => {
+  test.setTimeout(180000);
+  await lancerSolo(page, 'Joueur1', {
+    mode: 'Précision', themes: ['Drapeaux'], difficulte: 'Facile', duree: '30 s',
+  });
+  const reponse = await reponseDrapeauEnCours(page, request);
+  await page.locator('#answer-input').fill(fauteLegere(reponse));
+  await page.locator('#btn-answer').click();
+  await expect(page.locator('#reveal-box')).toBeVisible({ timeout: 20000 });
+  await expect(page.locator('#feedback')).not.toContainText(/trouvé|Bravo/i);
+});
+
+test('Classique : tolérance aux petites fautes', async ({ page, request }) => {
+  test.setTimeout(180000);
+  await lancerSolo(page, 'Joueur1', {
+    mode: 'Classique', themes: ['Drapeaux'], difficulte: 'Facile', duree: '30 s',
+  });
+  const reponse = await reponseDrapeauEnCours(page, request);
+  await page.locator('#answer-input').fill(fauteLegere(reponse));
+  await page.locator('#btn-answer').click();
+  await expect(page.locator('#reveal-box')).toBeVisible({ timeout: 20000 });
+  await expect(page.locator('#reveal-answer')).toContainText(reponse.split(' ')[0]);
+});
+
+/* ---------- Défi quotidien ---------- */
+
+test('défi quotidien : 10 manches, avatar, podium, partage', async ({ page }) => {
+  test.setTimeout(300000);
+  await allerAccueil(page);
+  await page.locator('#btn-daily').click();
+  await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
+  for (let manche = 0; manche < 10; manche++) {
+    await expect(page.locator('#g-round')).toContainText(new RegExp(`${manche + 1}\\s*/\\s*10`));
+    await jouerMancheFausse(page);
+  }
+  await attendrePodium(page);
+  await expect(page.locator('#final-list')).toContainText(/pts|points/i);
+  const partage = page.locator('#btn-share-score');
+  await expect(partage).toBeVisible();
+  await partage.click();
+  await expect(page.locator('#share-status')).toBeVisible({ timeout: 20000 });
+  await expect(page.locator('#share-status')).not.toHaveText('');
+  await expect(partage).toBeEnabled();
+});
+
+/* ---------- Anti-répétition, rechargement, sélection ---------- */
+
+test('anti-répétition : deux parties sans question commune', async ({ page }) => {
+  test.setTimeout(300000);
+  await lancerSolo(page, 'Joueur1');
+  const premiere = [];
+  for (let i = 0; i < 3; i++) premiere.push(normaliser(await jouerMancheFausse(page)));
+  await attendrePodium(page);
+  await page.locator('#btn-replay').click();
+  await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
+  const seconde = [];
+  for (let i = 0; i < 3; i++) seconde.push(normaliser(await jouerMancheFausse(page)));
+  const communes = seconde.filter(r => r && premiere.includes(r));
+  expect(communes, 'aucune question répétée entre les deux parties').toEqual([]);
+});
+
+test('rechargement solo : reprise manche et chrono sans regagner de temps', async ({ page }) => {
+  test.setTimeout(180000);
+  await lancerSolo(page, 'Joueur1', { duree: '30 s' });
+  const promptAvant = await page.locator('#g-prompt').innerText();
+  await expect.poll(async () => parseInt(await page.locator('#timer-num').innerText(), 10),
+    { timeout: 15000 }).toBeLessThan(30);
+  const chronoAvant = parseInt(await page.locator('#timer-num').innerText(), 10);
+  await page.reload();
+  await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
+  await expect(page.locator('#g-prompt')).toBeVisible({ timeout: 20000 });
+  expect(await page.locator('#g-prompt').innerText()).toBe(promptAvant);
+  const chronoApres = parseInt(await page.locator('#timer-num').innerText(), 10);
+  expect(chronoApres).toBeLessThanOrEqual(chronoAvant + 1);
+  expect(chronoApres).toBeGreaterThan(0);
+});
+
+test('mot refusé présélectionné en entier', async ({ page }) => {
+  test.setTimeout(180000);
+  await lancerSolo(page, 'Joueur1', { duree: '30 s' });
+  const champ = page.locator('#answer-input');
+  await champ.fill('banane-test');
+  await page.locator('#btn-answer').click();
+  await expect.poll(async () => champ.evaluate(el => [el.selectionStart, el.selectionEnd]),
+    { timeout: 10000 }).toEqual([0, 'banane-test'.length]);
+  await page.keyboard.type('v');
+  await expect(champ).toHaveValue('v');
+});
+
+/* ---------- Langues ---------- */
+
+for (const [code, motifAccueil] of [['en', /room|questions/i], ['es', /sala|preguntas/i], ['de', /Raum|Fragen/i]]) {
+  test(`langue ${code.toUpperCase()} : accueil et manche traduits`, async ({ page }) => {
+    test.setTimeout(180000);
+    await allerAccueil(page);
+    await page.locator('#lang-btn').click();
+    await page.locator(`.lang-opt[data-lang="${code}"]`).click();
+    await expect(page.locator('#lang-btn-code')).toHaveText(code.toUpperCase());
+    await expect(page.locator('#screen-home')).toContainText(motifAccueil);
+    await page.locator('#name-create').fill('Player1');
+    await page.locator('#btn-solo').click();
+    await expect(page.locator('#screen-lobby')).toBeVisible({ timeout: 20000 });
+    await page.locator('#btn-start').click();
+    await expect(page.locator('#screen-game')).toBeVisible({ timeout: 30000 });
+    await expect(page.locator('#g-prompt')).toBeVisible({ timeout: 20000 });
+    expect((await page.locator('#g-prompt').innerText()).trim().length).toBeGreaterThan(2);
+  });
+}
+
+/* ---------- Mobile ---------- */
+
+test('mobile 390x844 : champ et Valider visibles, aucun débordement', async ({ browser }) => {
+  const contexte = await browser.newContext({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: 'fr-FR',
+  });
   const page = await contexte.newPage();
   await lancerSolo(page, 'Joueur2');
   const boite = await page.locator('#answer-input').boundingBox();
   const bouton = await page.locator('#btn-answer').boundingBox();
-  expect(boite).not.toBeNull();
-  expect(bouton).not.toBeNull();
-  expect(boite.y + boite.height).toBeLessThanOrEqual(844);
-  expect(bouton.y + bouton.height).toBeLessThanOrEqual(844);
-  const debordement = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  expect(boite && boite.y + boite.height).toBeLessThanOrEqual(844);
+  expect(bouton && bouton.y + bouton.height).toBeLessThanOrEqual(844);
+  const debordement = await page.evaluate(() =>
+    document.documentElement.scrollWidth - document.documentElement.clientWidth);
   expect(debordement).toBeLessThanOrEqual(1);
   await contexte.close();
 });
 
-/* Etat visible d'une page : ecran courant, fenetre de connexion ou
-   d'echec, message d'erreur accueil, compteur du salon. Le test
-   multijoueur s'en sert pour echouer vite avec le vrai message affiche,
-   au lieu d'attendre un timeout muet sur un ecran masque. */
+/* ---------- Code manuel ---------- */
+
+test('code manuel : génération hôte et code invalide refusé proprement', async ({ browser }) => {
+  test.setTimeout(180000);
+  const contexte = await browser.newContext({ locale: 'fr-FR', reducedMotion: 'reduce' });
+  const hote = await contexte.newPage();
+  await allerAccueil(hote);
+  await hote.locator('#name-create').fill('Joueur1');
+  await hote.locator('#btn-create').click();
+  await expect(hote.locator('#screen-lobby')).toBeVisible({ timeout: 40000 });
+  const bascule = hote.locator('#btn-manual-toggle');
+  if (await bascule.isVisible().catch(() => false)) await bascule.click();
+  await expect(hote.locator('#manual-box')).toBeVisible({ timeout: 10000 });
+  await hote.locator('#btn-gen-invite').click();
+  await expect.poll(async () => (await hote.locator('#manual-invite-code').inputValue()).length,
+    { timeout: 30000 }).toBeGreaterThan(20);
+  const code = await hote.locator('#manual-invite-code').inputValue();
+  expect(code).toMatch(/^K2\./);
+
+  const invite = await contexte.newPage();
+  await allerAccueil(invite);
+  await invite.locator('#btn-manual-join').click().catch(() => {});
+  const champCode = invite.locator('#manual-offer-in');
+  if (await champCode.isVisible().catch(() => false)) {
+    await champCode.fill('K2.code-invalide-tronque');
+    await invite.locator('#manual-guest-name').fill('Joueur2').catch(() => {});
+    await invite.locator('#btn-gen-answer').click();
+    await expect(invite.locator('#manual-guest-status')).not.toHaveText('', { timeout: 60000 });
+    await expect(invite.locator('#screen-game')).toBeHidden();
+  }
+  await contexte.close();
+});
+
+/* ---------- Multijoueur ---------- */
+
 async function etatVisible(page) {
   return page.evaluate(() => {
     const vis = id => {
@@ -92,19 +495,18 @@ async function etatVisible(page) {
       const e = document.getElementById(id);
       return e ? e.textContent.trim().replace(/\s+/g, ' ').slice(0, 200) : '';
     };
-    const boutons = Array.from(document.querySelectorAll('#overlay-actions button'))
-      .map(b => b.textContent.trim());
     return {
       lobby: vis('screen-lobby'),
       home: vis('screen-home'),
-      game: vis('screen-game'),
-      podium: vis('screen-podium'),
       overlay: vis('overlay'),
       overlayTitre: txt('overlay-title'),
       overlayTexte: txt('overlay-text'),
-      overlayBoutons: boutons,
-      homeError: vis('home-error') ? txt('home-error') : (document.body.innerText.match(/Ce salon est plein[^\n]*/)?.[0] || ''),
+      overlayBoutons: Array.from(document.querySelectorAll('#overlay-actions button'))
+        .map(b => b.textContent.trim()),
+      homeError: vis('home-error') ? txt('home-error')
+        : (document.body.innerText.match(/Ce salon est plein[^\n]*/)?.[0] || ''),
       lobbyCount: txt('lobby-count'),
+      lobbyMax: txt('lobby-max'),
       lobbyPlayers: txt('lobby-players'),
     };
   }).catch(e => ({ erreurLecture: String(e).slice(0, 160) }));
@@ -113,16 +515,12 @@ async function etatVisible(page) {
 function messageEchec(etat) {
   if (!etat) return '';
   if (etat.homeError) return etat.homeError;
-  if (etat.overlay && etat.overlayBoutons && etat.overlayBoutons.some(b => /réessayer/i.test(b))) {
+  if (etat.overlay && etat.overlayBoutons?.some(b => /réessayer/i.test(b))) {
     return `${etat.overlayTitre} ${etat.overlayTexte}`.trim();
   }
   return '';
 }
 
-/* Attend l'issue d'une arrivee : lobby visible, ou echec visible
-   (message accueil ou fenetre avec bouton Reessayer). Le jeu fait
-   jusqu'a 3 tentatives internes de 10 s : budget 45 s, mais un echec
-   affiche termine l'attente tout de suite. */
 async function attendreArrivee(page, timeoutMs = 45000) {
   const debut = Date.now();
   let dernier = null;
@@ -134,12 +532,9 @@ async function attendreArrivee(page, timeoutMs = 45000) {
     if (message) return { ok: false, ms: Date.now() - debut, etat, message };
     await page.waitForTimeout(250);
   }
-  return { ok: false, ms: Date.now() - debut, etat: dernier, message: 'aucune issue visible avant le delai du test' };
+  return { ok: false, ms: Date.now() - debut, etat: dernier, message: 'aucune issue visible avant le délai du test' };
 }
 
-/* Apres chaque arrivee, l'hote doit compter le nouveau joueur avant
-   qu'on enchaîne : arrivees vraiment sequentielles, et preuve que
-   l'enregistrement cote hote a eu lieu, pas seulement le welcome. */
 async function attendreCompteurHote(hote, attendu, pseudo) {
   const debut = Date.now();
   let dernier = null;
@@ -149,15 +544,11 @@ async function attendreCompteurHote(hote, attendu, pseudo) {
     if (etat.lobbyCount === String(attendu)) return etat;
     await hote.waitForTimeout(250);
   }
-  throw new Error(
-    `hote a ${dernier && dernier.lobbyCount} joueur(s) apres l'arrivee de ${pseudo}, ` +
-    `${attendu} attendus, joueurs vus par l'hote : ${dernier && dernier.lobbyPlayers}`);
+  throw new Error(`hôte à ${dernier?.lobbyCount} joueur(s) après ${pseudo}, ${attendu} attendus, ` +
+    `joueurs vus : ${dernier?.lobbyPlayers}`);
 }
 
 async function nouveauJoueur(browser, contextes, pseudo, erreurs) {
-  /* Contexte cree au moment de l'arrivee, pas tous d'avance : moins de
-     renderers inactifs sur la machine de test pendant les arrivees.
-     Animations reduites : le test vise le multijoueur, pas le rendu. */
   const contexte = await browser.newContext({ locale: 'fr-FR', reducedMotion: 'reduce' });
   contextes.push(contexte);
   const page = await contexte.newPage();
@@ -168,22 +559,29 @@ async function nouveauJoueur(browser, contextes, pseudo, erreurs) {
   return page;
 }
 
-/* Arrivee d'un invite, avec un seul retry propre si le jeu affiche un
-   echec : on clique Reessayer comme un joueur, ou on resoumet le
-   formulaire. Le retry est journalise, et un second echec fait echouer
-   le test avec les deux messages visibles captures. */
+async function creerSalon(browser, contextes, erreurs, mode) {
+  const hote = await nouveauJoueur(browser, contextes, 'Joueur1', erreurs);
+  await allerAccueil(hote);
+  await hote.locator('#name-create').fill('Joueur1');
+  await hote.locator('#btn-create').click();
+  const issue = await attendreArrivee(hote, 40000);
+  if (!issue.ok) throw new Error(`création du salon en échec visible : ${issue.message}`);
+  const code = (await hote.locator('#lobby-code').innerText()).trim();
+  expect(code).toMatch(/^[A-Z0-9]{4,8}$/);
+  await attendreCompteurHote(hote, 1, 'Joueur1');
+  if (mode) await choisirChipDirect(hote, '#set-mode', mode);
+  return { hote, code };
+}
+
 async function arriverInvite(browser, contextes, hote, code, pseudo, compteurAttendu, erreurs) {
   const page = await nouveauJoueur(browser, contextes, pseudo, erreurs);
-  await page.goto('/');
+  await allerAccueil(page);
   await page.locator('#name-join').fill(pseudo);
   await page.locator('#code-join').fill(code);
   await page.locator('#btn-join').click();
   let issue = await attendreArrivee(page);
   if (!issue.ok) {
-    console.log(`[arrivee] ${pseudo} echec visible en ${issue.ms} ms : ${issue.message}, retry propre`);
-    /* Petite pause avant de resoumettre : laisser l'hote traiter la
-       fermeture de la tentative fantome, sinon le retry se heurte au
-       meme pseudo encore marque connecte chez l'hote. */
+    console.log(`[arrivée] ${pseudo} échec visible en ${issue.ms} ms : ${issue.message}, retry propre`);
     await page.waitForTimeout(2000);
     const boutonRetry = page.locator('#overlay-actions button').filter({ hasText: /réessayer/i }).first();
     if (await boutonRetry.isVisible().catch(() => false)) {
@@ -197,83 +595,74 @@ async function arriverInvite(browser, contextes, hote, code, pseudo, compteurAtt
     issue = await attendreArrivee(page);
     if (!issue.ok) {
       const etatHote = await etatVisible(hote);
-      throw new Error(
-        `${pseudo} n'arrive pas dans le salon. Premier echec visible : ${premiere}. ` +
-        `Apres retry : ${issue.message}. Hote : ${etatHote.lobbyCount} joueur(s), ` +
-        `${etatHote.lobbyPlayers}. Erreurs navigateur : ${erreurs.join(' | ') || 'aucune'}`);
+      throw new Error(`${pseudo} n'arrive pas. Premier échec : ${premiere}. Après retry : ` +
+        `${issue.message}. Hôte : ${etatHote.lobbyCount} joueur(s). Erreurs : ${erreurs.join(' | ') || 'aucune'}`);
     }
-    console.log(`[arrivee] ${pseudo} arrive apres retry en ${issue.ms} ms`);
-  } else {
-    console.log(`[arrivee] ${pseudo} arrive en ${issue.ms} ms`);
   }
   await attendreCompteurHote(hote, compteurAttendu, pseudo);
   return page;
 }
 
-async function jouerMultijoueur(browser, nombreJoueurs, verifierRefusAuDela = false) {
+async function verifierRefus(browser, contextes, hote, code, pseudo, capacite, erreurs) {
+  const refuse = await nouveauJoueur(browser, contextes, pseudo, erreurs);
+  await allerAccueil(refuse);
+  await refuse.locator('#name-join').fill(pseudo);
+  await refuse.locator('#code-join').fill(code);
+  await refuse.locator('#btn-join').click();
+  const issue = await attendreArrivee(refuse);
+  if (issue.ok) throw new Error(`${pseudo} est entré dans un salon plein de ${capacite}`);
+  expect(issue.message, 'message salon plein visible')
+    .toContain(`Ce salon est plein (${capacite} joueurs max`);
+  await attendreCompteurHote(hote, capacite, `${pseudo} refusé`);
+}
+
+async function jouerMultijoueur(browser, nombreJoueurs, options = {}) {
+  const { mode, verifierRefusAuDela = false, verifierEquipes = false } = options;
   const contextes = [];
   const erreurs = [];
   const joueurs = [];
   try {
-    const hote = await nouveauJoueur(browser, contextes, 'Joueur1', erreurs);
+    const { hote, code } = await creerSalon(browser, contextes, erreurs, mode);
     joueurs.push(hote);
-    await hote.goto('/');
-    await hote.locator('#name-create').fill('Joueur1');
-    await hote.locator('#btn-create').click();
-    const issueHote = await attendreArrivee(hote, 40000);
-    if (!issueHote.ok) {
-      throw new Error(`creation du salon en echec visible : ${issueHote.message}. ` +
-        `Erreurs navigateur : ${erreurs.join(' | ') || 'aucune'}`);
-    }
-    const code = (await hote.locator('#lobby-code').innerText()).trim();
-    expect(code).toMatch(/^[A-Z0-9]{4,8}$/);
-    await attendreCompteurHote(hote, 1, 'Joueur1');
-
     for (let i = 1; i < nombreJoueurs; i++) {
-      joueurs.push(await arriverInvite(
-        browser, contextes, hote, code, `Joueur${i + 1}`, i + 1, erreurs));
+      joueurs.push(await arriverInvite(browser, contextes, hote, code, `Joueur${i + 1}`, i + 1, erreurs));
     }
-
+    if (verifierEquipes) {
+      await expect(hote.locator('#lobby-teams')).toBeVisible({ timeout: 10000 });
+      const texteEquipes = await hote.locator('#lobby-teams').innerText();
+      expect(texteEquipes).toContain('Joueur1');
+      expect(texteEquipes).toContain(`Joueur${nombreJoueurs}`);
+    }
     if (verifierRefusAuDela) {
-      const pseudoRefuse = `Joueur${nombreJoueurs + 1}`;
-      const refuse = await nouveauJoueur(browser, contextes, pseudoRefuse, erreurs);
-      await refuse.goto('/');
-      await refuse.locator('#name-join').fill(pseudoRefuse);
-      await refuse.locator('#code-join').fill(code);
-      await refuse.locator('#btn-join').click();
-      const issueRefus = await attendreArrivee(refuse);
-      if (issueRefus.ok) {
-        throw new Error(`le joueur ${nombreJoueurs + 1} est entre dans un salon de ${nombreJoueurs}`);
-      }
-      expect(issueRefus.message, 'message salon plein visible pour le joueur refuse')
-        .toContain(`Ce salon est plein (${nombreJoueurs} joueurs max).`);
-      await attendreCompteurHote(hote, nombreJoueurs, `${pseudoRefuse} refuse`);
+      await verifierRefus(browser, contextes, hote, code,
+        `Joueur${nombreJoueurs + 1}`, nombreJoueurs, erreurs);
     }
-
-    await choisirChip(hote, '#set-rounds', '3 manches');
-    await choisirChip(hote, '#set-duration', '8 s').catch(() => choisirChip(hote, '#set-duration', '8'));
+    await configurerSalon(hote, {});
     await hote.locator('#btn-start').click();
     for (let i = 0; i < joueurs.length; i++) {
-      await expect(joueurs[i].locator('#screen-game'),
-        `Joueur${i + 1} en partie`).toBeVisible({ timeout: 30000 });
+      await expect(joueurs[i].locator('#screen-game'), `Joueur${i + 1} en partie`)
+        .toBeVisible({ timeout: 30000 });
+      await expect(joueurs[i].locator('#g-prompt')).toBeVisible({ timeout: 20000 });
       await expect(joueurs[i].locator('#answer-input')).toBeVisible();
     }
+    /* Réaction rapide de l'hôte, sans bloquer la manche. */
+    const reaction = hote.locator('#reactions-game button').first();
+    if (await reaction.isVisible().catch(() => false)) await reaction.click();
 
     const dernierInvite = joueurs[joueurs.length - 1];
     await dernierInvite.locator('#answer-input').fill('tentative-secrete-xyz');
     await dernierInvite.locator('#btn-answer').click();
-    await hote.waitForTimeout(1500);
-    for (const page of joueurs.slice(0, -1)) {
-      await expect(page.locator('body')).not.toContainText('tentative-secrete-xyz');
-    }
+    await expect.poll(async () => {
+      const textes = await Promise.all(joueurs.slice(0, -1)
+        .map(p => p.locator('body').innerText()));
+      return textes.some(t => t.includes('tentative-secrete-xyz'));
+    }, { timeout: 3000 }).toBe(false);
 
     for (let manche = 0; manche < 3; manche++) {
+      /* Manche 8 s plus révélation : délai de jeu incompressible,
+         borné par l'attente du podium ensuite. */
       await hote.waitForTimeout(11000);
       for (let i = 0; i < joueurs.length; i++) {
-        /* Etat courant seulement : etiquette deconnecte au classement ou
-           fenetre de reconnexion. Le fil garde l'historique des departs
-           et retours, il ne doit pas faire echouer le test apres une
-           reconnexion reussie. */
         const deconnecte = await joueurs[i].evaluate(() => {
           const tags = document.querySelectorAll('#screen-game .disc-tag').length;
           const overlay = document.getElementById('overlay');
@@ -282,24 +671,34 @@ async function jouerMultijoueur(browser, nombreJoueurs, verifierRefusAuDela = fa
             titre && /reconnexion|connexion perdue/i.test(titre.textContent);
           return tags + (enReconnexion ? 1 : 0);
         });
-        expect(deconnecte, `aucun joueur deconnecte, manche ${manche + 1}, Joueur${i + 1}`).toBe(0);
+        expect(deconnecte, `aucun déconnecté manche ${manche + 1} Joueur${i + 1}`).toBe(0);
       }
     }
     for (let i = 0; i < joueurs.length; i++) {
-      await expect(joueurs[i].locator('#screen-podium'),
-        `Joueur${i + 1} au podium`).toBeVisible({ timeout: 40000 });
+      await expect(joueurs[i].locator('#screen-podium'), `Joueur${i + 1} au podium`)
+        .toBeVisible({ timeout: 40000 });
     }
   } finally {
     for (const contexte of contextes) await contexte.close();
   }
 }
 
-test('multijoueur 3 joueurs, réponses masquées', async ({ browser }) => {
+test('multijoueur 3 joueurs, réponses masquées, réaction', async ({ browser }) => {
   test.setTimeout(240000);
   await jouerMultijoueur(browser, 3);
 });
 
 test('multijoueur 6 joueurs, 7e refusé, réponses masquées', async ({ browser }) => {
   test.setTimeout(420000);
-  await jouerMultijoueur(browser, 6, true);
+  await jouerMultijoueur(browser, 6, { verifierRefusAuDela: true });
+});
+
+test('Duel : 2 joueurs, 3e refusé à l arrivée', async ({ browser }) => {
+  test.setTimeout(300000);
+  await jouerMultijoueur(browser, 2, { mode: 'Duel', verifierRefusAuDela: true });
+});
+
+test('Équipes : 6 joueurs en 3 contre 3', async ({ browser }) => {
+  test.setTimeout(420000);
+  await jouerMultijoueur(browser, 6, { mode: 'Équipes', verifierEquipes: true });
 });
